@@ -602,11 +602,12 @@ class TestMRC88ZoneQueryResolution:
 
     def test_volume_query_zone2(self, emulator: EmulatorClient) -> None:
         """Volume query for zone 2 should return zone2_volume value."""
-        emulator.state.set('zone2_volume', 42)
+        # 32, not 42: the MRC88 volume range is 0..38 (manual), so 42 is not a legal level
+        emulator.state.set('zone2_volume', 32)
         response = emulator.process_command(b'?2VO+')
         decoded = response.decode('ascii')
         assert '(?P<' not in decoded, f'raw regex in response: {decoded!r}'
-        assert '42' in decoded
+        assert '32' in decoded
 
     def test_source_query_resolves_zone_value(
         self, emulator: EmulatorClient
