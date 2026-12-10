@@ -110,6 +110,101 @@ nc localhost 84
 !VOL?
 ```
 
+## Test-Control API
+
+Start with `--control-port` to make the emulator a digital twin a test suite can reset, steer, break and inspect. Tests assert what the device is now doing (`/state`), not what a UI shows.
+
+```bash
+avemu mcintosh/mx160 --port 5001 --control-port 6001 --no-tui
+```
+
+- **Bind address:** `127.0.0.1` by default. Pass `--control-host <lan-ip>` for a physical phone. The API is unauthenticated, so keep it on a trusted network.
+- **Format:** JSON over HTTP. Errors are `{ "error": "..." }` with status 400, 404 or 413.
+- **Disabled** unless `--control-port` is given.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /health` | `{ model, port, clients }` |
+| `GET /state` | `{ model, state }` with normalized keys |
+| `GET /log?since=<seq>` | `{ entries, next, truncated }` |
+| `POST /reset` | defaults, empty log, no faults, all clients dropped |
+| `POST /front-panel` | `{ patch }`: change state as if on the device |
+| `POST /faults` | `{ name, ...params }`: inject a fault |
+| `DELETE /faults` | clear every fault |
+
+```bash
+curl -s localhost:6001/health
+# {"model": "mcintosh/mx160", "port": 5001, "clients": 0}
+
+curl -s localhost:6001/state
+# {"model": "mcintosh/mx160", "state": {"power": false, "volume": 30, "mute": false, "input": 0, ...}}
+
+curl -s -X POST localhost:6001/reset
+```
+
+### State keys
+
+`source` is exposed as `input`. Everything else keeps the protocol's own name. Multi-zone devices use `zoneN_<key>`.
+
+| Model | Keys |
+|---|---|
+| `mcintosh/mx160` | `power volume mute input loudness dim_level trim_bass trim_treble trim_center trim_lfe trim_surround_left trim_surround_right trim_height verbosity zone2_power zone2_volume zone2_mute zone2_input dim roomperfect_focus roomperfect_voicing lipsync audio_mode audio_type trim_surround max_volume volume_offset` |
+| `oppo/bdp83` | `power playback_state tray_status volume mute disc_type track chapter total_tracks total_chapters time_elapsed time_remaining repeat_mode` |
+| `xantech/mrc88` | `zone1..8_power`, `zone1..8_input`, `zone1..8_volume`, `zone1..8_mute` (no top-level `power`) |
+| `mcintosh/ma7900` | `power volume mute input` |
+| `mcintosh/mr89` | `power band frequency preset signal_strength stereo rds_station rds_program_type` |
+
+### Command log
+
+Every entry has a `seq` that only goes up, even across `/reset`. Poll with `since=<next>` from the previous response. `truncated` is true if the 5000-entry buffer dropped entries you had not read.
+
+```bash
+curl -s 'localhost:6001/log?since=0'
+# {"entries": [
+#   {"seq": 1, "ts": "...", "client": "127.0.0.1:50211", "kind": "connect", "data": ""},
+#   {"seq": 2, "ts": "...", "client": "127.0.0.1:50211", "kind": "rx", "data": "!VOL(55)",
+#    "command": "volume_set", "args": {"level": 55}},
+#   {"seq": 3, "ts": "...", "client": "127.0.0.1:50211", "kind": "tx", "data": "!VOL(55)"}
+# ], "next": 3, "truncated": false}
+```
+
+- **Kinds:** `rx`, `tx`, `connect`, `disconnect`, `refused` (`data` names the fault), `dropped` (an older controller displaced by a new one on a device with `max_connections`; `data` is `max-connections`).
+- **`command` and `args`:** the protocol's command name and parsed arguments, present on `rx` when the command is recognized.
+- **Pushes:** an unsolicited front-panel update appears as a `tx` entry with `"unsolicited": true`.
+
+### Front panel
+
+Applies the patch atomically (a bad key or value changes nothing) and, when the protocol defines an unsolicited update for the change, sends it to every connected client.
+
+```bash
+curl -s -X POST localhost:6001/front-panel -d '{"patch": {"volume": 77, "input": 4}}'
+# {"applied": {...}, "state": {...},
+#  "push": {"status": "pushed", "messages": ["!VOL(77)", ...], "delivered": 1}}
+```
+
+`push.status` is one of `pushed`, `no-change`, `no-clients-connected`, `not-pushed-feedback-level-off` (the protocol has an update but the device feedback level is 0; the MX160 boots that way, send `!VERB(2)` to enable) or `not-pushed-protocol-defines-no-unsolicited-update`.
+
+### Faults
+
+```bash
+curl -s -X POST localhost:6001/faults -d '{"name": "slow-replies", "delayMs": 1500}'
+curl -s -X DELETE localhost:6001/faults
+```
+
+| Fault | What the twin does |
+|---|---|
+| `refuses-connections` | closes every new connection immediately with a reset (existing connections are untouched) |
+| `goes-silent` | accepts and reads, but processes nothing and never replies; state unchanged |
+| `acknowledges-but-does-not-act` | replies exactly as a success would, then discards the state change |
+| `allows-one-controller` | refuses a new connection while another client is connected |
+| `slow-replies` | waits `delayMs` (0..60000, required) before processing each command |
+
+Faults combine until `DELETE /faults` or `POST /reset`.
+
+### Framing
+
+Commands are split on the protocol's `command_eol` (CR, LF and CRLF are always accepted), so several pipelined commands in one TCP segment each run. A command split across segments is reassembled. An unterminated command is processed after 250 ms.
+
 ## Example Session
 
 ```console

@@ -6,17 +6,24 @@ without requiring physical hardware.
 """
 
 import argparse
+import copy
+import json
 import logging
 import os
 import re
 import socket
+import struct
 import sys
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from difflib import get_close_matches
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import RLock
+from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import coloredlogs
 
@@ -62,6 +69,15 @@ class CommandLogEntry:
     command: str
     response: str
     is_error: bool
+    # control API fields: seq is the rx sequence number, tx_seq the reply's
+    # (0 when there was no reply); kind is 'command', 'connect', 'disconnect',
+    # 'refused' or 'dropped'. connection events reuse command/response for the
+    # detail text.
+    seq: int = 0
+    tx_seq: int = 0
+    kind: str = 'command'
+    command_name: str | None = None
+    args: dict[str, Any] | None = None
 
 
 # ============================================================================
@@ -71,8 +87,19 @@ class CommandLogEntry:
 _state_lock = RLock()
 _emulator_lock = RLock()
 _clients: list['Server'] = []
-_command_log: deque[CommandLogEntry] = deque(maxlen=100)
+# sized so a BDD scenario never loses entries before the test reads them
+COMMAND_LOG_MAXLEN = 5000
+_command_log: deque[CommandLogEntry] = deque(maxlen=COMMAND_LOG_MAXLEN)
 _stats = {'commands': 0, 'connections': 0, 'errors': 0}
+# control API bookkeeping, all guarded by _state_lock
+_event_seq = 0  # monotonic across resets so pollers using ?since= never go backwards
+_evicted_through = 0  # highest seq dropped because the deque was full
+_faults: dict[str, dict[str, Any]] = {}
+
+# how long an unterminated partial command waits for more bytes before it is
+# processed as-is (preserves the old behaviour for clients that omit the terminator)
+PARTIAL_COMMAND_FLUSH_SECONDS = 0.25
+CLIENT_IDLE_TIMEOUT_SECONDS = 300.0
 
 # ============================================================================
 # TUI STATE
@@ -254,6 +281,124 @@ def find_similar_commands(cmd: str, protocol: ProtocolDefinition) -> list[str]:
 # SERVER CLASS
 # ============================================================================
 
+def _tui_commands() -> list[CommandLogEntry]:
+    """Command entries only; the TUI has no use for connection events."""
+    with _state_lock:
+        return [entry for entry in _command_log if entry.kind == 'command']
+
+
+def _append_log_entry(entry: CommandLogEntry, with_reply: bool = False) -> None:
+    """Assign sequence numbers and append. Caller must hold _state_lock."""
+    global _event_seq, _evicted_through
+    if len(_command_log) == _command_log.maxlen:
+        oldest = _command_log[0]
+        _evicted_through = max(_evicted_through, oldest.tx_seq or oldest.seq)
+    _event_seq += 1
+    entry.seq = _event_seq
+    if with_reply:
+        _event_seq += 1
+        entry.tx_seq = _event_seq
+    _command_log.append(entry)
+
+
+def _log_event(client_id: str, kind: str, detail: str = '') -> None:
+    """Record a connect, disconnect or refused event for the control API."""
+    with _state_lock:
+        _append_log_entry(
+            CommandLogEntry(
+                timestamp=datetime.now(),
+                client_id=client_id,
+                command=detail,
+                response='',
+                is_error=False,
+                kind=kind,
+            )
+        )
+
+
+def _build_terminator(protocol: ProtocolDefinition) -> re.Pattern[bytes]:
+    """Regex splitting a byte stream into commands on the protocol terminator.
+
+    CR, LF and CRLF are always accepted too, so a client that ends lines with
+    CRLF works against a CR-terminated protocol.
+    """
+    encoding = protocol.protocol.encoding or 'ascii'
+    alternatives = [b'\r\n', b'\r', b'\n']
+    if protocol.protocol.command_eol:
+        alternatives.append(re.escape(protocol.protocol.command_eol.encode(encoding)))
+    alternatives.sort(key=len, reverse=True)
+    return re.compile(b'|'.join(alternatives))
+
+
+def _resolve_command(
+    emulator: EmulatorClient, raw: bytes
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Semantic command name and args for the log; (None, None) when unknown."""
+    try:
+        # private pyavcontrol helper: the only way to resolve the command without
+        # executing it
+        match = emulator._identify_command(raw)
+    except Exception:
+        return None, None
+    if match is None:
+        return None, None
+    group, action, params = match
+    name = group if action == 'default' else f'{group}.{action}'
+    return name, json.loads(json.dumps(params, default=str))
+
+
+# The synthetic McIntosh MR89 (mcintosh/mr89.yaml) keeps both bands in one `frequency`: FM in tenths
+# of a MHz, AM in kHz. Its tune and seek replies echo `#FREQ={frequency}`, but how far a step moves
+# differs by band, which the protocol file cannot say, so the twin moves the frequency here first.
+SYNTHETIC_TUNER = 'mcintosh/mr89'
+TUNER_BANDS = {
+    # band: (lowest, highest, one tune step), all in the wire's units
+    'FM': (875, 1080, 1),
+    'AM': (530, 1710, 10),
+}
+# stations a seek can find: invented for the twin, never part of the protocol file
+TUNER_STATIONS = {
+    'FM': (885, 911, 955, 1001, 1043, 1079),
+    'AM': (570, 880, 1070, 1500),
+}
+
+
+def _tune_synthetic_tuner(protocol: ProtocolDefinition, emulator: EmulatorClient, command: str | None) -> None:
+    """Move the MR89's frequency for #TUN+/- (one step) and #SEEK+/- (the next station), clamped to the band."""
+    if command not in ('tune_up', 'tune_down', 'seek_up', 'seek_down'):
+        return
+    if protocol.device is None or protocol.device.id != SYNTHETIC_TUNER:
+        return
+    state = emulator.state
+    band = str(state.get('band') or 'FM')
+    low, high, step = TUNER_BANDS.get(band, TUNER_BANDS['FM'])
+    current = int(state.get('frequency'))
+    if command.startswith('tune'):
+        target = current + (step if command == 'tune_up' else -step)
+    else:
+        stations = TUNER_STATIONS.get(band, ())
+        ahead = [f for f in stations if f > current] if command == 'seek_up' else [f for f in stations if f < current]
+        # past the last station a seek wraps round the band, as a tuner's seek does
+        target = (min(ahead) if command == 'seek_up' else max(ahead)) if ahead else (stations[0] if command == 'seek_up' else stations[-1]) if stations else current
+    state.set('frequency', max(low, min(high, target)))
+
+
+def _snapshot_emulator(emulator: EmulatorClient) -> tuple[Any, Any, int]:
+    """Exact copy of mutable emulator state (private attrs: DeviceState has no restore)."""
+    state = emulator.state
+    return (
+        copy.deepcopy(state._global_vars),
+        copy.deepcopy(state._zones),
+        emulator.feedback_level,
+    )
+
+
+def _restore_emulator(emulator: EmulatorClient, snapshot: tuple[Any, Any, int]) -> None:
+    state = emulator.state
+    state._global_vars, state._zones, emulator._feedback_level = copy.deepcopy(snapshot)
+    emulator.drain_notifications()
+
+
 class Server(threading.Thread):
     """Handle a single client connection to the emulator."""
 
@@ -270,6 +415,12 @@ class Server(threading.Thread):
         self._emulator = emulator
         self._protocol = protocol
         self._client_id = f'{address[0]}:{address[1]}'
+        self._terminator = _build_terminator(protocol)
+        encoding = protocol.protocol.encoding or 'ascii'
+        self._command_eol = (protocol.protocol.command_eol or '\r').encode(encoding)
+        self._send_lock = threading.Lock()
+        self._closed = False  # set by reset; guarded by _emulator_lock
+        self._quiet = False  # reset-initiated close is not logged as a disconnect
         self._register_client()
 
     def _register_client(self) -> None:
@@ -277,14 +428,49 @@ class Server(threading.Thread):
             LOG.info('client connected: addr=%s', self._client_id)
             _clients.append(self)
             _stats['connections'] += 1
+            _log_event(self._client_id, 'connect')
 
     def _deregister_client(self) -> None:
         with _state_lock:
             LOG.info('client disconnected: addr=%s', self._client_id)
             if self in _clients:
                 _clients.remove(self)
+                if not self._quiet:
+                    _log_event(self._client_id, 'disconnect')
 
-    def _log_command(self, command: str, response: str) -> None:
+    def mark_dropped(self) -> None:
+        """Stop serving this client and silence its disconnect log; caller holds _emulator_lock.
+
+        Commands already waiting on the lock see _closed and do nothing, so a dropped
+        client can never change state after the drop. Only flags are touched here.
+        """
+        self._closed = True
+        self._quiet = True
+
+    def hang_up(self) -> None:
+        """Wake the handler thread by shutting the socket down; call with no locks held.
+
+        shutdown() makes a blocked recv() return at once. The handler thread closes its
+        own socket on the way out: closing it from here races with the thread polling
+        it, which can leave the thread (and anyone joining it) stuck until a timeout.
+        """
+        try:
+            self._socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def send(self, data: bytes) -> None:
+        """Send bytes to the client; serialized so replies and pushes never interleave."""
+        with self._send_lock:
+            self._socket.sendall(data)
+
+    def _log_command(
+        self,
+        command: str,
+        response: str,
+        command_name: str | None = None,
+        args: dict[str, Any] | None = None,
+    ) -> None:
         with _state_lock:
             is_err = is_error_response(response)
             entry = CommandLogEntry(
@@ -293,33 +479,72 @@ class Server(threading.Thread):
                 command=command,
                 response=response,
                 is_error=is_err,
+                command_name=command_name,
+                args=args,
             )
-            _command_log.append(entry)
+            _append_log_entry(entry, with_reply=bool(response))
             _stats['commands'] += 1
             if is_err:
                 _stats['errors'] += 1
 
+    def _handle_command(self, raw: bytes) -> None:
+        """Process one terminator-delimited command and send the reply."""
+        cmd_str = raw.decode('ascii', errors='replace').strip()
+        LOG.debug('received: client=%s, cmd=%s', self._client_id, repr(cmd_str))
+
+        faults = active_faults()
+        if 'slow-replies' in faults:
+            time.sleep(faults['slow-replies']['delayMs'] / 1000.0)
+
+        with _emulator_lock:
+            if self._closed:
+                return
+            if 'goes-silent' in faults:
+                # a hung device: bytes arrive, nothing is processed, nothing is sent
+                self._log_command(cmd_str, '')
+                return
+
+            payload = raw.strip() + self._command_eol
+            command_name, args = _resolve_command(self._emulator, payload)
+            snapshot = None
+            if 'acknowledges-but-does-not-act' in faults:
+                snapshot = _snapshot_emulator(self._emulator)
+            _tune_synthetic_tuner(self._protocol, self._emulator, command_name)
+            response = self._emulator.process_command(payload)
+            if snapshot is not None:
+                # the reply above was built as if the command worked; undo the effect
+                _restore_emulator(self._emulator, snapshot)
+
+            response_str = response.decode('ascii', errors='replace').strip() if response else ''
+            self._log_command(cmd_str, response_str, command_name, args)
+
+        if response:
+            LOG.debug('sending: client=%s, response=%s', self._client_id, repr(response_str))
+            self.send(response)
+
     def run(self) -> None:
         try:
-            self._socket.settimeout(300.0)
+            buffer = b''
+            while not self._closed:
+                # an unterminated partial command only waits briefly for more bytes
+                self._socket.settimeout(
+                    PARTIAL_COMMAND_FLUSH_SECONDS if buffer else CLIENT_IDLE_TIMEOUT_SECONDS
+                )
+                try:
+                    data = self._socket.recv(1024)
+                except socket.timeout:
+                    if not buffer:
+                        raise
+                    commands, buffer = [buffer], b''
+                else:
+                    if not data:
+                        break
+                    parts = self._terminator.split(buffer + data)
+                    buffer = parts.pop()  # b'' when the stream ended on a terminator
+                    commands = [part for part in parts if part.strip()]
 
-            while True:
-                data = self._socket.recv(1024)
-                if not data:
-                    break
-
-                cmd_str = data.decode('ascii', errors='replace').strip()
-                LOG.debug('received: client=%s, cmd=%s', self._client_id, repr(cmd_str))
-
-                with _emulator_lock:
-                    response = self._emulator.process_command(data)
-
-                response_str = response.decode('ascii', errors='replace').strip() if response else ''
-                self._log_command(cmd_str, response_str)
-
-                if response:
-                    LOG.debug('sending: client=%s, response=%s', self._client_id, repr(response_str))
-                    self._socket.send(response)
+                for raw in commands:
+                    self._handle_command(raw)
 
         except socket.timeout:
             LOG.debug('client timeout: addr=%s', self._client_id)
@@ -327,6 +552,9 @@ class Server(threading.Thread):
             LOG.debug('client reset: addr=%s', self._client_id)
         except BrokenPipeError:
             LOG.debug('client pipe broken: addr=%s', self._client_id)
+        except OSError as e:
+            if not self._closed:
+                LOG.error('connection error: addr=%s, err=%s', self._client_id, e)
         except Exception as e:
             LOG.error('connection error: addr=%s, err=%s', self._client_id, e)
         finally:
@@ -335,6 +563,386 @@ class Server(threading.Thread):
             except Exception:
                 pass
             self._deregister_client()
+
+
+def _connection_limit(protocol: ProtocolDefinition) -> int | None:
+    """The device's own simultaneous-connection limit (connection.ip.max_connections)."""
+    ip = protocol.connection.ip if protocol.connection else None
+    return ip.max_connections if ip else None
+
+
+def _displace_old_controllers(limit: int) -> None:
+    """Drop the oldest controllers so one more connection fits within `limit`.
+
+    A device with max_connections 1 does not refuse the newcomer: it drops the
+    controller that was already connected (the MX160 behaviour its protocol notes).
+    """
+    with _emulator_lock:
+        with _state_lock:
+            victims = _clients[: max(0, len(_clients) - limit + 1)]
+            for victim in victims:
+                victim.mark_dropped()
+                _log_event(victim._client_id, 'dropped', 'max-connections')
+    for victim in victims:
+        victim.hang_up()
+    if victims:
+        LOG.info('displaced old controllers: dropped=%d, limit=%d', len(victims), limit)
+
+
+def accept_client(
+    sock: socket.socket,
+    address: tuple[str, int],
+    emulator: EmulatorClient,
+    protocol: ProtocolDefinition,
+) -> None:
+    """Start serving a new connection unless a fault says to refuse it."""
+    client_id = f'{address[0]}:{address[1]}'
+    limit = _connection_limit(protocol)
+    if limit is not None:
+        with _state_lock:
+            displace = not any(f in _faults for f in ('refuses-connections', 'allows-one-controller'))
+        if displace:
+            _displace_old_controllers(limit)
+    with _state_lock:
+        if 'refuses-connections' in _faults:
+            refusal = 'refuses-connections'
+        elif 'allows-one-controller' in _faults and _clients:
+            refusal = 'allows-one-controller'
+        else:
+            refusal = None
+        if refusal:
+            _log_event(client_id, 'refused', refusal)
+
+    if refusal:
+        LOG.info('connection refused: addr=%s, fault=%s', client_id, refusal)
+        try:
+            # linger 0 closes with RST so the client sees a hard failure, not a clean EOF
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+        except OSError:
+            pass
+        sock.close()
+        return
+
+    Server(sock, address, emulator, protocol).start()
+
+
+# ============================================================================
+# CONTROL API (test-control HTTP surface for BDD suites)
+# ============================================================================
+
+FAULT_NAMES = (
+    'refuses-connections',
+    'goes-silent',
+    'acknowledges-but-does-not-act',
+    'allows-one-controller',
+    'slow-replies',
+)
+MAX_SLOW_REPLY_MS = 60_000
+MAX_CONTROL_BODY_BYTES = 64 * 1024
+LOOPBACK_HOSTS = ('127.0.0.1', 'localhost', '::1')
+
+
+class ControlError(Exception):
+    """A control API request that must be answered with an HTTP error."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def active_faults() -> dict[str, dict[str, Any]]:
+    with _state_lock:
+        return copy.deepcopy(_faults)
+
+
+def _to_raw_state_key(key: str) -> str:
+    """Normalized key (input, zone2_input) back to the protocol's name (source, ...)."""
+    if key == 'input':
+        return 'source'
+    if key.startswith('zone') and key.endswith('_input'):
+        return key[: -len('input')] + 'source'
+    return key
+
+
+def normalize_state(raw: dict[str, Any]) -> dict[str, Any]:
+    """Rename the protocol's `source` to the `input` the app and BDD steps use.
+
+    Everything else keeps the protocol's own key (power, volume, mute, ...);
+    per-zone devices use zoneN_<key>. Nested `zones` (if a protocol has it) pass through.
+    """
+    if 'input' in raw:
+        return dict(raw)
+    normalized: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key == 'source':
+            normalized['input'] = value
+        elif key.startswith('zone') and key.endswith('_source'):
+            normalized[key[: -len('source')] + 'input'] = value
+        else:
+            normalized[key] = value
+    return normalized
+
+
+def reset_twin(emulator: EmulatorClient) -> None:
+    """Model defaults, empty log, no faults, every client disconnected."""
+    with _emulator_lock:
+        with _state_lock:
+            clients = list(_clients)
+            for client in clients:
+                client.mark_dropped()
+            _clients.clear()
+            emulator.reset_state()
+            _command_log.clear()
+            _faults.clear()
+            _stats.update(commands=0, connections=0, errors=0)
+    # outside the locks, and without joining: handler threads exit on their own once woken
+    for client in clients:
+        client.hang_up()
+    LOG.info('control reset: dropped_clients=%d', len(clients))
+
+
+def set_fault(body: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    name = body.get('name')
+    if name not in FAULT_NAMES:
+        raise ControlError(400, f'unknown fault {name!r}; valid: {", ".join(FAULT_NAMES)}')
+    params: dict[str, Any] = {}
+    if name == 'slow-replies':
+        delay_ms = body.get('delayMs')
+        if isinstance(delay_ms, bool) or not isinstance(delay_ms, int):
+            raise ControlError(400, 'slow-replies requires integer delayMs')
+        if not 0 <= delay_ms <= MAX_SLOW_REPLY_MS:
+            raise ControlError(400, f'delayMs must be 0..{MAX_SLOW_REPLY_MS}')
+        params['delayMs'] = delay_ms
+    with _state_lock:
+        _faults[name] = params
+    LOG.info('control fault set: name=%s, params=%s', name, params)
+    return active_faults()
+
+
+def clear_faults() -> None:
+    with _state_lock:
+        _faults.clear()
+    LOG.info('control faults cleared')
+
+
+def apply_front_panel(
+    emulator: EmulatorClient, protocol: ProtocolDefinition, patch: Any
+) -> dict[str, Any]:
+    """Change state as if on the device itself, pushing an unsolicited update if defined."""
+    if not isinstance(patch, dict) or not patch:
+        raise ControlError(400, 'patch must be a non-empty object')
+
+    with _emulator_lock:
+        state = emulator.state
+        raw_patch = {_to_raw_state_key(key): value for key, value in patch.items()}
+        unknown = [key for key in raw_patch if not state.has(key)]
+        if unknown:
+            valid = sorted(normalize_state(state.to_dict()))
+            raise ControlError(400, f'unknown state keys {unknown}; valid: {valid}')
+
+        before = state.to_dict()
+        snapshot = _snapshot_emulator(emulator)
+        emulator.drain_notifications()  # drop anything left from earlier commands
+        try:
+            for key, value in raw_patch.items():
+                state.set(key, value)
+        except (KeyError, ValueError, TypeError) as e:
+            _restore_emulator(emulator, snapshot)
+            raise ControlError(400, f'invalid patch value: {e}') from e
+
+        # private pyavcontrol helper: builds the protocol's own unsolicited messages
+        emulator._generate_notifications(before)
+        messages = emulator.drain_notifications()
+        changed = state.diff(before)
+        after = normalize_state(state.to_dict())
+
+        with _state_lock:
+            targets = list(_clients)
+        delivered = 0
+        for message in messages:
+            text = message.decode('ascii', errors='replace').strip()
+            for client in targets:
+                try:
+                    client.send(message)
+                except OSError:
+                    continue
+                delivered += 1
+                with _state_lock:
+                    _append_log_entry(
+                        CommandLogEntry(
+                            timestamp=datetime.now(),
+                            client_id=client._client_id,
+                            command='front-panel',
+                            response=text,
+                            is_error=False,
+                            kind='unsolicited',
+                        )
+                    )
+
+    if not changed:
+        status = 'no-change'
+    elif messages and targets:
+        status = 'pushed'
+    elif messages:
+        status = 'no-clients-connected'
+    elif _protocol_defines_update(protocol, changed):
+        status = 'not-pushed-feedback-level-off'
+    else:
+        status = 'not-pushed-protocol-defines-no-unsolicited-update'
+    LOG.info('control front-panel: keys=%s, push=%s, delivered=%d', sorted(raw_patch), status, delivered)
+    return {
+        'applied': {key: after.get(key) for key in (normalize_state(raw_patch))},
+        'state': after,
+        'push': {
+            'status': status,
+            'messages': [m.decode('ascii', errors='replace').strip() for m in messages],
+            'delivered': delivered,
+        },
+    }
+
+
+def _protocol_defines_update(protocol: ProtocolDefinition, changed: dict[str, Any]) -> bool:
+    for response in (protocol.responses or {}).values():
+        updates = getattr(response, 'updates', None) or {}
+        if any(key in updates for key in changed):
+            return True
+    return False
+
+
+def log_view(since: int) -> dict[str, Any]:
+    """Log entries after `since` expanded to rx/tx/connect/disconnect/refused events."""
+    entries: list[dict[str, Any]] = []
+    with _state_lock:
+        for entry in _command_log:
+            stamp = entry.timestamp.astimezone().isoformat(timespec='milliseconds')
+            base = {'ts': stamp, 'client': entry.client_id}
+            if entry.kind == 'command':
+                if entry.seq > since:
+                    rx: dict[str, Any] = {**base, 'seq': entry.seq, 'kind': 'rx', 'data': entry.command}
+                    if entry.command_name:
+                        rx['command'] = entry.command_name
+                        rx['args'] = entry.args or {}
+                    entries.append(rx)
+                if entry.tx_seq and entry.tx_seq > since:
+                    entries.append(
+                        {**base, 'seq': entry.tx_seq, 'kind': 'tx', 'data': entry.response}
+                    )
+            elif entry.seq > since:
+                kind = 'tx' if entry.kind == 'unsolicited' else entry.kind
+                item = {**base, 'seq': entry.seq, 'kind': kind, 'data': entry.response or entry.command}
+                if entry.kind == 'unsolicited':
+                    item['unsolicited'] = True
+                entries.append(item)
+        return {
+            'entries': entries,
+            'next': _event_seq,
+            'truncated': since < _evicted_through,
+        }
+
+
+def make_control_handler(
+    emulator: EmulatorClient,
+    protocol: ProtocolDefinition,
+    model: str,
+    tcp_port: int,
+) -> type[BaseHTTPRequestHandler]:
+    class ControlHandler(BaseHTTPRequestHandler):
+        server_version = 'avemu-control'
+
+        def log_message(self, format: str, *args: Any) -> None:
+            LOG.debug('control http: client=%s, request=%s', self.client_address[0], format % args)
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode()
+            try:
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                # the caller gave up (its HTTP timeout) before the answer was ready
+                LOG.info('control client disconnected before reply: path=%s, status=%d', self.path, status)
+
+        def _read_body(self) -> dict[str, Any]:
+            length = int(self.headers.get('Content-Length') or 0)
+            if length > MAX_CONTROL_BODY_BYTES:
+                raise ControlError(413, 'request body too large')
+            if length == 0:
+                return {}
+            try:
+                body = json.loads(self.rfile.read(length))
+            except ValueError as e:
+                raise ControlError(400, f'invalid JSON body: {e}') from e
+            if not isinstance(body, dict):
+                raise ControlError(400, 'JSON body must be an object')
+            return body
+
+        def _dispatch(self, method: str) -> None:
+            url = urlparse(self.path)
+            try:
+                route = (method, url.path.rstrip('/') or '/')
+                if route == ('GET', '/health'):
+                    with _state_lock:
+                        clients = len(_clients)
+                    self._send_json(200, {'model': model, 'port': tcp_port, 'clients': clients})
+                elif route == ('GET', '/state'):
+                    with _emulator_lock:
+                        state = normalize_state(emulator.state.to_dict())
+                    self._send_json(200, {'model': model, 'state': state})
+                elif route == ('GET', '/log'):
+                    raw_since = parse_qs(url.query).get('since', ['0'])[0]
+                    if not raw_since.isdigit():
+                        raise ControlError(400, 'since must be a non-negative integer')
+                    self._send_json(200, log_view(int(raw_since)))
+                elif route == ('POST', '/reset'):
+                    reset_twin(emulator)
+                    self._send_json(200, {'ok': True, 'next': log_view(0)['next']})
+                elif route == ('POST', '/front-panel'):
+                    patch = self._read_body().get('patch')
+                    self._send_json(200, apply_front_panel(emulator, protocol, patch))
+                elif route == ('POST', '/faults'):
+                    self._send_json(200, {'faults': set_fault(self._read_body())})
+                elif route == ('DELETE', '/faults'):
+                    clear_faults()
+                    self._send_json(200, {'faults': {}})
+                else:
+                    raise ControlError(404, f'no route for {method} {url.path}')
+            except ControlError as e:
+                self._send_json(e.status, {'error': e.message})
+            except Exception as e:
+                LOG.error('control request failed: path=%s, err=%s', self.path, e, exc_info=e)
+                self._send_json(500, {'error': 'internal error'})
+
+        def do_GET(self) -> None:
+            self._dispatch('GET')
+
+        def do_POST(self) -> None:
+            self._dispatch('POST')
+
+        def do_DELETE(self) -> None:
+            self._dispatch('DELETE')
+
+    return ControlHandler
+
+
+def start_control_server(
+    host: str,
+    port: int,
+    emulator: EmulatorClient,
+    protocol: ProtocolDefinition,
+    model: str,
+    tcp_port: int,
+) -> ThreadingHTTPServer:
+    """Serve the control API on a daemon thread; raises OSError if the bind fails."""
+    if host not in LOOPBACK_HOSTS:
+        LOG.warning('control api is unauthenticated and bound beyond loopback: host=%s', host)
+    httpd = ThreadingHTTPServer((host, port), make_control_handler(emulator, protocol, model, tcp_port))
+    httpd.daemon_threads = True
+    threading.Thread(target=httpd.serve_forever, daemon=True, name='avemu-control').start()
+    LOG.info('control api listening: host=%s, port=%d', host, httpd.server_address[1])
+    return httpd
 
 
 def get_default_port(protocol: ProtocolDefinition) -> int | None:
@@ -502,7 +1110,7 @@ def handle_navigation(direction: str) -> None:
     else:
         # navigate command log
         with _state_lock:
-            max_idx = len(_command_log) - 1
+            max_idx = len(_tui_commands()) - 1
 
         if direction == 'up':
             if _tui_state.selected_log_idx < max_idx:
@@ -620,7 +1228,7 @@ def run_with_rich_tui(
 
     def render_commands() -> Panel:
         with _state_lock:
-            recent = list(_command_log)[-MAX_LOG_DISPLAY:]
+            recent = _tui_commands()[-MAX_LOG_DISPLAY:]
 
         table = Table(show_header=True, box=None, padding=(0, 1))
         table.add_column('Time', style='dim', width=10)
@@ -896,7 +1504,7 @@ def run_with_rich_tui(
         else:
             # show command log detail
             with _state_lock:
-                recent = list(_command_log)
+                recent = _tui_commands()
 
             if _tui_state.selected_log_idx >= 0 and _tui_state.selected_log_idx < len(recent):
                 entry = recent[-(1 + _tui_state.selected_log_idx)]
@@ -1086,7 +1694,7 @@ def run_with_rich_tui(
                     readable, _, _ = select.select([server_socket], [], [], 0.05)
                     if readable:
                         sock, address = server_socket.accept()
-                        Server(sock, address, emulator, protocol).start()
+                        accept_client(sock, address, emulator, protocol)
                 except BlockingIOError:
                     pass
 
@@ -1139,7 +1747,7 @@ def run_simple(
     try:
         while True:
             sock, address = server_socket.accept()
-            Server(sock, address, emulator, protocol).start()
+            accept_client(sock, address, emulator, protocol)
     except KeyboardInterrupt:
         LOG.info('shutting down')
 
@@ -1189,6 +1797,17 @@ def main() -> None:
         '--demo',
         action='store_true',
         help='auto-generate demo traffic (for recordings)',
+    )
+    parser.add_argument(
+        '--control-port',
+        type=int,
+        default=None,
+        help='serve the test-control HTTP API on this port (disabled by default)',
+    )
+    parser.add_argument(
+        '--control-host',
+        default='127.0.0.1',
+        help='control API bind address (default=127.0.0.1; unauthenticated, keep it local)',
     )
     args = parser.parse_args()
 
@@ -1252,6 +1871,18 @@ def main() -> None:
         server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server_socket.bind((args.host, port))
         server_socket.listen(5)
+
+        if args.control_port is not None:
+            try:
+                start_control_server(
+                    args.control_host, args.control_port, emulator, protocol, protocol_id, port
+                )
+            except OSError as e:
+                LOG.error(
+                    'failed to bind control api: host=%s, port=%d, err=%s',
+                    args.control_host, args.control_port, e,
+                )
+                sys.exit(1)
 
         # start demo traffic generator if requested
         if args.demo:
