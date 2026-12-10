@@ -437,6 +437,31 @@ class TestMr89:
         state = mr89.state()
         assert (state['band'], state['frequency'], state['preset']) == ('AM', 900, 3)
 
+    def test_tune_steps_one_channel_on_the_band(self, tuner: Session, mr89: Twin) -> None:
+        # FM is in tenths of a MHz (0.1 MHz a step), AM in kHz (10 kHz a step): a tuner that only echoed
+        # the frequency let an app's tune buttons look as if they worked
+        assert tuner.ask('#FREQ=1043') == b'#FREQ=1043\r'
+        assert tuner.ask('#TUN+') == b'#FREQ=1044\r'
+        assert tuner.ask('#TUN-') == b'#FREQ=1043\r'
+        assert tuner.ask('#BAND=AM') == b'#BAND=AM\r'
+        assert tuner.ask('#FREQ=1050') == b'#FREQ=1050\r'
+        assert tuner.ask('#TUN+') == b'#FREQ=1060\r'
+        assert tuner.ask('#TUN-') == b'#FREQ=1050\r'
+        assert mr89.state()['frequency'] == 1050
+
+    def test_tune_stops_at_the_ends_of_the_band(self, tuner: Session, mr89: Twin) -> None:
+        assert tuner.ask('#FREQ=1080') == b'#FREQ=1080\r'
+        assert tuner.ask('#TUN+') == b'#FREQ=1080\r'
+        assert tuner.ask('#FREQ=875') == b'#FREQ=875\r'
+        assert tuner.ask('#TUN-') == b'#FREQ=875\r'
+
+    def test_seek_finds_the_next_station_either_way(self, tuner: Session, mr89: Twin) -> None:
+        assert tuner.ask('#FREQ=885') == b'#FREQ=885\r'
+        up = int(tuner.ask('#SEEK+')[6:-1])
+        assert up > 885 and mr89.state()['frequency'] == up
+        assert int(tuner.ask('#SEEK-')[6:-1]) == 885
+        assert mr89.state()['band'] == 'FM'
+
     def test_out_of_range_frequency_and_preset_are_refused(self, tuner: Session, mr89: Twin) -> None:
         assert tuner.ask('#FREQ=5000') == b'ERROR\r'
         assert tuner.ask('#PRE=21') == b'ERROR\r'

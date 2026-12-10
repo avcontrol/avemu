@@ -347,6 +347,42 @@ def _resolve_command(
     return name, json.loads(json.dumps(params, default=str))
 
 
+# The synthetic McIntosh MR89 (mcintosh/mr89.yaml) keeps both bands in one `frequency`: FM in tenths
+# of a MHz, AM in kHz. Its tune and seek replies echo `#FREQ={frequency}`, but how far a step moves
+# differs by band, which the protocol file cannot say, so the twin moves the frequency here first.
+SYNTHETIC_TUNER = 'mcintosh/mr89'
+TUNER_BANDS = {
+    # band: (lowest, highest, one tune step), all in the wire's units
+    'FM': (875, 1080, 1),
+    'AM': (530, 1710, 10),
+}
+# stations a seek can find: invented for the twin, never part of the protocol file
+TUNER_STATIONS = {
+    'FM': (885, 911, 955, 1001, 1043, 1079),
+    'AM': (570, 880, 1070, 1500),
+}
+
+
+def _tune_synthetic_tuner(protocol: ProtocolDefinition, emulator: EmulatorClient, command: str | None) -> None:
+    """Move the MR89's frequency for #TUN+/- (one step) and #SEEK+/- (the next station), clamped to the band."""
+    if command not in ('tune_up', 'tune_down', 'seek_up', 'seek_down'):
+        return
+    if protocol.device is None or protocol.device.id != SYNTHETIC_TUNER:
+        return
+    state = emulator.state
+    band = str(state.get('band') or 'FM')
+    low, high, step = TUNER_BANDS.get(band, TUNER_BANDS['FM'])
+    current = int(state.get('frequency'))
+    if command.startswith('tune'):
+        target = current + (step if command == 'tune_up' else -step)
+    else:
+        stations = TUNER_STATIONS.get(band, ())
+        ahead = [f for f in stations if f > current] if command == 'seek_up' else [f for f in stations if f < current]
+        # past the last station a seek wraps round the band, as a tuner's seek does
+        target = (min(ahead) if command == 'seek_up' else max(ahead)) if ahead else (stations[0] if command == 'seek_up' else stations[-1]) if stations else current
+    state.set('frequency', max(low, min(high, target)))
+
+
 def _snapshot_emulator(emulator: EmulatorClient) -> tuple[Any, Any, int]:
     """Exact copy of mutable emulator state (private attrs: DeviceState has no restore)."""
     state = emulator.state
@@ -473,6 +509,7 @@ class Server(threading.Thread):
             snapshot = None
             if 'acknowledges-but-does-not-act' in faults:
                 snapshot = _snapshot_emulator(self._emulator)
+            _tune_synthetic_tuner(self._protocol, self._emulator, command_name)
             response = self._emulator.process_command(payload)
             if snapshot is not None:
                 # the reply above was built as if the command worked; undo the effect
