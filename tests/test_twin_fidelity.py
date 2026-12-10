@@ -403,13 +403,15 @@ class TestMrc88StateTracking:
 
 
 class TestDefaultPorts:
-    def test_mrc88_and_mr89_have_a_tcp_default_port(self) -> None:
+    def test_network_unit_has_a_default_port_and_serial_unit_has_none(self) -> None:
         import avemu
         from pyavcontrol import ProtocolLibrary
 
         library = ProtocolLibrary()
-        assert avemu.get_default_port(library.load('xantech/mrc88')) == 5003
+        # the MR89 has a network port in its manual; the MRC88 is RS-232 only, so fixture scripts
+        # pass its emulator port explicitly instead of the protocol inventing one
         assert avemu.get_default_port(library.load('mcintosh/mr89')) == 5006
+        assert avemu.get_default_port(library.load('xantech/mrc88')) is None
 
 
 # ============================================================================
