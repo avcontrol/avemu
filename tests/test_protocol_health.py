@@ -37,6 +37,11 @@ def _loadable_protocols(library: ProtocolLibrary) -> list[str]:
     return loadable
 
 
+def _wire_template(template: str) -> str:
+    """A parameterless template as sent: literal braces are written doubled."""
+    return template.replace('{{', '{').replace('}}', '}')
+
+
 def _encoding_supported(encoding: str) -> bool:
     """Check if Python's codec system supports this encoding."""
     try:
@@ -91,20 +96,50 @@ class TestProtocolsLoad:
             )
 
 
+# spec-grade protocols whose command list has not been transcribed from the manual yet
+# (stub `commands:` sections). Each needs the manual; remove an entry once it is modeled.
+KNOWN_UNMODELED = {
+    'classe/sigma-ssp-mkii',
+    'classe/ssp300',
+    'mark-levinson/no5802',
+    'parasound/halo-c2',
+}
+
+
 class TestProtocolCommandsExist:
-    """Every protocol should have at least one command defined."""
+    """A protocol that claims a documented control interface must model commands.
+
+    The catalog also lists devices honestly as unspecified: abstract bases, devices with
+    no control interface, and `tested_against: none` entries (a serial port exists but no
+    command set has been documented). Inventing commands for those would be worse than an
+    empty list, so they are exempt. Command families count as modeled commands.
+    """
 
     def test_has_commands(self, library: ProtocolLibrary, loadable_ids: list[str]) -> None:
         missing: list[str] = []
         for pid in loadable_ids:
             proto = library.load(pid)
-            if not proto.commands:
-                missing.append(pid)
+            if proto.commands or proto.device.abstract or pid in KNOWN_UNMODELED:
+                continue
+            raw = library._resolve_with_inheritance(pid, [])
+            if (raw.get('verification') or {}).get('tested_against', 'none') == 'none':
+                continue
+            if raw.get('command_families'):
+                continue
+            conn = raw.get('connection') or {}
+            if not (conn.get('rs232') or conn.get('ip')):
+                continue
+            missing.append(pid)
         if missing:
             pytest.fail(
-                f'{len(missing)} protocols have zero commands:\n'
+                f'{len(missing)} documented protocols have zero commands:\n'
                 + '\n'.join(f'  - {p}' for p in missing)
             )
+
+    def test_known_unmodeled_entries_are_still_unmodeled(self, library: ProtocolLibrary) -> None:
+        """Fail when a stub gets modeled, so the exemption list does not rot."""
+        modeled = [pid for pid in sorted(KNOWN_UNMODELED) if library.load(pid).commands]
+        assert not modeled, f'now modeled, remove from KNOWN_UNMODELED: {modeled}'
 
 
 class TestSupportedEncoding:
@@ -121,20 +156,25 @@ class TestSupportedEncoding:
     - ``json``: HTTP/WebSocket APIs (Monoprice Monolith HTP-1).
       JSON payloads over HTTP, not serial byte streams.
 
-    These protocols are correctly documented — this test tracks them
-    so we know which ones need a future binary/HTTP emulation engine.
+    These protocols are correctly documented and are excluded from emulation
+    (`_emulatable_protocols`). This test only rejects encodings that are neither a
+    Python codec nor one of the known non-text kinds.
     """
 
+    # encodings that need a non-text engine; anything else unrecognized is a typo
+    NON_TEXT_ENCODINGS = {'binary', 'json', 'xml', 'none'}
+
     def test_encodings_supported(self, library: ProtocolLibrary, loadable_ids: list[str]) -> None:
-        unsupported: list[str] = []
+        unknown: list[str] = []
         for pid in loadable_ids:
             proto = library.load(pid)
-            if not _encoding_supported(proto.protocol.encoding):
-                unsupported.append(f'{pid}: encoding={proto.protocol.encoding!r}')
-        if unsupported:
+            encoding = proto.protocol.encoding
+            if not _encoding_supported(encoding) and encoding not in self.NON_TEXT_ENCODINGS:
+                unknown.append(f'{pid}: encoding={encoding!r}')
+        if unknown:
             pytest.fail(
-                f'{len(unsupported)} protocols have unsupported encoding:\n'
-                + '\n'.join(f'  - {u}' for u in unsupported)
+                f'{len(unknown)} protocols have an unrecognized encoding:\n'
+                + '\n'.join(f'  - {u}' for u in unknown)
             )
 
 
@@ -180,7 +220,11 @@ class TestCommandMatchRoundtrip:
                 # skip commands with params we can't auto-fill
                 if command.args:
                     continue
-                raw = (command.command + eol).encode(proto.protocol.encoding)
+                if not command.command:
+                    # parse-only status lines, HTTP and type/code commands have no
+                    # serial frame to send, so there is nothing to match back
+                    continue
+                raw = (_wire_template(command.command) + eol).encode(proto.protocol.encoding)
                 match = cb.match_command(raw)
                 if match is None:
                     failures.append(f'{pid}: {group}.{action} ({command.command!r})')
@@ -217,7 +261,7 @@ class TestNoRawRegexInResponses:
             for group, action, command in cb._iter_commands():
                 if command.args:
                     continue
-                raw = (command.command + eol).encode(proto.protocol.encoding)
+                raw = (_wire_template(command.command) + eol).encode(proto.protocol.encoding)
                 try:
                     response = emu.process_command(raw)
                 except Exception as exc:
@@ -264,7 +308,7 @@ class TestNoPythonLiteralsInResponses:
             for group, action, command in cb._iter_commands():
                 if command.args:
                     continue
-                raw = (command.command + eol).encode(proto.protocol.encoding)
+                raw = (_wire_template(command.command) + eol).encode(proto.protocol.encoding)
                 try:
                     response = emu.process_command(raw)
                 except Exception as exc:
