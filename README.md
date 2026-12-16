@@ -205,6 +205,16 @@ Faults combine until `DELETE /faults` or `POST /reset`.
 
 Commands are split on the protocol's `command_eol` (CR, LF and CRLF are always accepted), so several pipelined commands in one TCP segment each run. A command split across segments is reassembled. An unterminated command is processed after 250 ms.
 
+### Binary protocols
+
+Protocols with `encoding: binary` (Arcam, Mark Levinson, JVC, Lexicon and about 100 more) are served by a separate byte-level engine, `avemu_binary.py`. There is no terminator to split on: a frame ends where its template ends (or where the protocol's length byte says), so `0x00`, `0x0A` and `0x0D` inside a frame are plain data.
+
+- **Matching:** commands are matched on bytes against the catalog's frame templates. A frame split across TCP segments is reassembled; bytes that fit no frame are skipped to resync.
+- **Length and checksum:** when the protocol declares `checksum` / `checksum_algorithm` and `framing.length_byte_position: 0`, packets are validated on the way in and built the same way on the way out. A packet with a bad checksum is ignored.
+- **Replies:** built as bytes from the catalog's reply frame and the device state. A command with no reply frame in the catalog gets no reply.
+- **State:** `state_change` is honored when the catalog declares it. Without it, a setter whose argument is named like a state variable (`volume.set {volume}`) stores it, and `on` / `off` / `toggle` set the variable named like the command group.
+- **Log:** `/log` shows frames as hex, for example `21 01 0D 01 F0 0D`.
+
 ## Example Session
 
 ```console

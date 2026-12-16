@@ -30,6 +30,8 @@ import coloredlogs
 from pyavcontrol import EmulatorClient, ProtocolLibrary
 from pyavcontrol.schema import Command, CommandGroup, ProtocolDefinition
 
+from avemu_binary import BinaryEngine, Exchange, is_binary, to_hex
+
 LOG = logging.getLogger(__name__)
 
 DEFAULT_PORT = 4999
@@ -415,9 +417,13 @@ class Server(threading.Thread):
         self._emulator = emulator
         self._protocol = protocol
         self._client_id = f'{address[0]}:{address[1]}'
-        self._terminator = _build_terminator(protocol)
+        # a binary device is framed by its templates, not split on a terminator
+        self._binary = BinaryEngine(emulator, protocol) if is_binary(protocol) else None
         encoding = protocol.protocol.encoding or 'ascii'
-        self._command_eol = (protocol.protocol.command_eol or '\r').encode(encoding)
+        self._terminator = None if self._binary else _build_terminator(protocol)
+        self._command_eol = (
+            b'' if self._binary else (protocol.protocol.command_eol or '\r').encode(encoding)
+        )
         self._send_lock = threading.Lock()
         self._closed = False  # set by reset; guarded by _emulator_lock
         self._quiet = False  # reset-initiated close is not logged as a disconnect
@@ -522,6 +528,45 @@ class Server(threading.Thread):
             LOG.debug('sending: client=%s, response=%s', self._client_id, repr(response_str))
             self.send(response)
 
+    def _handle_binary(self, data: bytes) -> bytes:
+        """Frame ``data`` into whole commands, answer each; returns the unread rest."""
+        assert self._binary is not None
+        faults = active_faults()
+        if 'slow-replies' in faults:
+            time.sleep(faults['slow-replies']['delayMs'] / 1000.0)
+
+        replies: list[bytes] = []
+        with _emulator_lock:
+            if self._closed:
+                return b''
+            if 'goes-silent' in faults:
+                # a hung device: bytes arrive, nothing is processed, nothing is sent
+                self._log_command(to_hex(data), '')
+                return b''
+            snapshot = None
+            if 'acknowledges-but-does-not-act' in faults:
+                snapshot = _snapshot_emulator(self._emulator)
+            exchanges, rest = self._binary.feed(data)
+            if snapshot is not None:
+                # the replies were built as if the commands worked; undo their effect
+                _restore_emulator(self._emulator, snapshot)
+            for exchange in exchanges:
+                replies.append(self._log_exchange(exchange, faults))
+        for reply in replies:
+            if reply:
+                LOG.debug('sending: client=%s, response=%s', self._client_id, to_hex(reply))
+                self.send(reply)
+        return rest
+
+    def _log_exchange(self, exchange: Exchange, faults: dict[str, Any]) -> bytes:
+        self._log_command(
+            to_hex(exchange.frame),
+            to_hex(exchange.reply),
+            exchange.command,
+            exchange.args or None,
+        )
+        return exchange.reply
+
     def run(self) -> None:
         try:
             buffer = b''
@@ -535,10 +580,17 @@ class Server(threading.Thread):
                 except socket.timeout:
                     if not buffer:
                         raise
+                    if self._binary:
+                        LOG.debug('dropping unfinished frame: bytes=%s', to_hex(buffer))
+                        buffer = b''
+                        continue
                     commands, buffer = [buffer], b''
                 else:
                     if not data:
                         break
+                    if self._binary:
+                        buffer = self._handle_binary(buffer + data)
+                        continue
                     parts = self._terminator.split(buffer + data)
                     buffer = parts.pop()  # b'' when the stream ended on a terminator
                     commands = [part for part in parts if part.strip()]
@@ -952,21 +1004,27 @@ def get_default_port(protocol: ProtocolDefinition) -> int | None:
     return None
 
 
+def can_emulate(protocol: ProtocolDefinition) -> bool:
+    """Text protocols and byte-framed binary ones; authenticated sessions are not emulated."""
+    return not protocol.protocol.requires_auth and (
+        is_binary(protocol) or protocol.is_simple_protocol()
+    )
+
+
 def list_supported_protocols(library: ProtocolLibrary) -> None:
     """Display all supported protocols in formatted columns.
 
-    Only shows simple protocols (text-based, no authentication) that are
-    compatible with avemu's text-based emulation.
+    Shows text and binary protocols; authenticated ones are left out.
     """
     all_protocols = library.list_protocols()
 
-    # Filter to only simple protocols compatible with text emulation
+    # authenticated protocols need session management that avemu does not emulate
     protocols = []
     excluded_count = 0
     for p in all_protocols:
         try:
             proto = library.load(p)
-            if proto.is_simple_protocol():
+            if can_emulate(proto):
                 protocols.append(p)
             else:
                 excluded_count += 1
@@ -983,7 +1041,7 @@ def list_supported_protocols(library: ProtocolLibrary) -> None:
     print(format_data_into_columns(sorted(display_list)))
     print('\nUse either format: mcintosh/mx160 or mcintosh_mx160')
     if excluded_count > 0:
-        print(f'({excluded_count} binary/authenticated protocols excluded)\n')
+        print(f'({excluded_count} authenticated protocols excluded)\n')
     else:
         print()
 
@@ -1844,10 +1902,9 @@ def main() -> None:
         protocol.device.model if protocol.device else 'unknown',
     )
 
-    # Warn if protocol is not simple (binary or authenticated)
-    if not protocol.is_simple_protocol():
-        print(f'Warning: {args.model} uses binary or authenticated protocol.')
-        print('Text-based emulation may not work correctly.')
+    if not can_emulate(protocol):
+        print(f'Warning: {args.model} uses an authenticated protocol.')
+        print('Session handling is not emulated, so control may not work correctly.')
 
     emulator = EmulatorClient(protocol)
 

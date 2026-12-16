@@ -101,8 +101,6 @@ class TestProtocolsLoad:
 KNOWN_UNMODELED = {
     'classe/sigma-ssp-mkii',
     'classe/ssp300',
-    'mark-levinson/no5802',
-    'parasound/halo-c2',
 }
 
 
@@ -148,16 +146,17 @@ class TestSupportedEncoding:
     Some protocols use encodings that Python's codec system doesn't
     recognize because they aren't text-based:
 
-    - ``binary``: Raw binary framing (Arcam MZ, Lexicon MC, Parasound
-      HALO, Primare SP, Crown HiQnet, Marantz BD, Theta Casablanca).
-      Structured byte packets with headers, checksums, and fixed-length
-      fields. Requires a byte-level framing engine.
+    - ``binary``: Raw binary framing (Arcam, Lexicon MC, Parasound HALO,
+      Primare, Crown HiQnet, Marantz BD, JVC). Structured byte packets with
+      headers, checksums, and fixed-length fields. avemu serves these with
+      its byte-level engine (``avemu_binary.py``, tested in
+      ``test_binary_engine.py``); the text sweeps below skip them.
 
     - ``json``: HTTP/WebSocket APIs (Monoprice Monolith HTP-1).
       JSON payloads over HTTP, not serial byte streams.
 
-    These protocols are correctly documented and are excluded from emulation
-    (`_emulatable_protocols`). This test only rejects encodings that are neither a
+    ``json`` and the rest are excluded from emulation (`_emulatable_protocols`).
+    This test only rejects encodings that are neither a
     Python codec nor one of the known non-text kinds.
     """
 
