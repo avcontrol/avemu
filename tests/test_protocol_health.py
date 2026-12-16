@@ -101,8 +101,6 @@ class TestProtocolsLoad:
 KNOWN_UNMODELED = {
     'classe/sigma-ssp-mkii',
     'classe/ssp300',
-    'mark-levinson/no5802',
-    'parasound/halo-c2',
 }
 
 
