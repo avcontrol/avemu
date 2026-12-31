@@ -194,6 +194,7 @@ curl -s -X DELETE localhost:6001/faults
 | Fault | What the twin does |
 |---|---|
 | `refuses-connections` | closes every new connection immediately with a reset (existing connections are untouched) |
+| `goes-offline` | closes every live connection and resets every new one until faults are cleared; state and command log are kept |
 | `goes-silent` | accepts and reads, but processes nothing and never replies; state unchanged |
 | `acknowledges-but-does-not-act` | replies exactly as a success would, then discards the state change |
 | `allows-one-controller` | refuses a new connection while another client is connected |
