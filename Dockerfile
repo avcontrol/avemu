@@ -17,7 +17,7 @@ RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r requirements.txt
 
 # copy application code
-COPY avemu.py .
+COPY avemu.py avemu_binary.py avemu_denon.py .
 
 EXPOSE 4999
 

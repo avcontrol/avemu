@@ -1,0 +1,111 @@
+"""Denon and Marantz twin: replies and state follow denon/_receiver.yaml command_families.
+
+Real avemu subprocess, real TCP bytes, assertions on reply bytes and GET /state. Each test pins a
+behavior the document defines (MV half steps, Z2 zone-2 families) that the generic engine did not
+honor: it answered OK and changed nothing, rounded 34.5 to 34 and answered Z2? with Z21.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+
+import pytest
+
+from tests.test_control_api import Twin, spawn_twin
+from tests.test_twin_fidelity import Session, session
+
+RECEIVERS = ['denon/avr-x3800h', 'marantz/sr8015']
+
+
+@pytest.fixture(params=RECEIVERS)
+def receiver(request: pytest.FixtureRequest) -> Iterator[Twin]:
+    yield from spawn_twin(request.param)
+
+
+@pytest.fixture
+def ask(receiver: Twin) -> Iterator[Session]:
+    yield from session(receiver)
+
+
+class TestMainVolume:
+    @pytest.mark.parametrize(
+        ('command', 'reply', 'level'),
+        [
+            (b'MV50', b'MV50\r', 50),
+            (b'MV345', b'MV345\r', 34.5),  # three digits = half step (MV505 = 50.5)
+            (b'MV005', b'MV005\r', 0.5),
+            (b'MV05', b'MV05\r', 5),  # two digits stay zero padded
+            (b'MV00', b'MV00\r', 0),
+            (b'MV98', b'MV98\r', 98),
+        ],
+    )
+    def test_set_is_echoed_in_the_documented_encoding_and_held_exactly(
+        self, ask: Session, receiver: Twin, command: bytes, reply: bytes, level: float
+    ) -> None:
+        assert ask.ask(command.decode()) == reply
+        assert receiver.state()['volume'] == level
+        assert ask.ask('MV?') == reply
+
+    @pytest.mark.parametrize('command', ['MV99', 'MV985', 'MV346', 'MV5', 'MVABC'])
+    def test_values_outside_the_documented_range_are_ignored(
+        self, ask: Session, receiver: Twin, command: str
+    ) -> None:
+        assert ask.ask('MV40') == b'MV40\r'
+        assert ask.ask(command) == b''
+        assert receiver.state()['volume'] == 40
+
+    def test_front_panel_half_step_is_not_rounded(self, ask: Session, receiver: Twin) -> None:
+        receiver.post('/front-panel', {'patch': {'volume': 34.5}})
+        assert receiver.state()['volume'] == 34.5
+        assert ask.ask('MV?') == b'MV345\r'
+
+    def test_reset_restores_the_default_volume(self, ask: Session, receiver: Twin) -> None:
+        receiver.post('/front-panel', {'patch': {'volume': 34.5}})
+        receiver.post('/reset')
+        assert receiver.state()['volume'] == 30
+
+
+class TestZone2:
+    def test_power_query_says_on_or_off(self, ask: Session, receiver: Twin) -> None:
+        assert ask.ask('Z2?') == b'Z2OFF\r'
+        assert ask.ask('Z2ON') == b'Z2ON\r'
+        assert receiver.state()['zone2_power'] is True
+        assert ask.ask('Z2?') == b'Z2ON\r'
+        assert ask.ask('Z2OFF') == b'Z2OFF\r'
+        assert ask.ask('Z2?') == b'Z2OFF\r'
+
+    def test_source_selects_zone_2_and_powers_it_on_without_touching_the_main_zone(
+        self, ask: Session, receiver: Twin
+    ) -> None:
+        main = {key: receiver.state()[key] for key in ('volume', 'input', 'power')}
+        assert ask.ask('Z2CD') == b'Z2CD\r'
+        state = receiver.state()
+        assert state['zone2_input'] == 'CD'
+        assert state['zone2_power'] is True
+        assert {key: state[key] for key in main} == main
+
+    def test_source_outside_the_documented_list_is_ignored(self, ask: Session, receiver: Twin) -> None:
+        assert ask.ask('Z2NOPE') == b''
+        assert receiver.state()['zone2_input'] == ''
+        assert receiver.state()['zone2_power'] is False
+
+    def test_volume_is_two_digits_and_its_own_value(self, ask: Session, receiver: Twin) -> None:
+        assert ask.ask('Z264') == b'Z264\r'
+        assert ask.ask('Z2MV?') == b'Z2MV64\r'
+        state = receiver.state()
+        assert state['zone2_volume'] == 64
+        assert state['volume'] == 30
+
+    @pytest.mark.parametrize('command', ['Z299', 'Z2345', 'Z25'])
+    def test_volume_outside_whole_steps_0_to_98_is_ignored(self, ask: Session, receiver: Twin, command: str) -> None:
+        assert ask.ask('Z240') == b'Z240\r'
+        assert ask.ask(command) == b''
+        assert receiver.state()['zone2_volume'] == 40
+
+    def test_mute_replies_on_or_off(self, ask: Session, receiver: Twin) -> None:
+        assert ask.ask('Z2MU?') == b'Z2MUOFF\r'
+        assert ask.ask('Z2MUON') == b'Z2MUON\r'
+        assert receiver.state()['zone2_mute'] is True
+        assert ask.ask('Z2MU?') == b'Z2MUON\r'
+        assert ask.ask('Z2MUOFF') == b'Z2MUOFF\r'
+        assert receiver.state()['zone2_mute'] is False

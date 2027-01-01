@@ -31,6 +31,7 @@ from pyavcontrol import EmulatorClient, ProtocolLibrary
 from pyavcontrol.schema import Command, CommandGroup, ProtocolDefinition
 
 from avemu_binary import BinaryEngine, Exchange, is_binary, to_hex
+import avemu_denon
 
 LOG = logging.getLogger(__name__)
 
@@ -424,6 +425,7 @@ class Server(threading.Thread):
         self._command_eol = (
             b'' if self._binary else (protocol.protocol.command_eol or '\r').encode(encoding)
         )
+        self._denon_family = avemu_denon.applies_to(protocol)
         self._send_lock = threading.Lock()
         self._closed = False  # set by reset; guarded by _emulator_lock
         self._quiet = False  # reset-initiated close is not logged as a disconnect
@@ -516,7 +518,9 @@ class Server(threading.Thread):
             if 'acknowledges-but-does-not-act' in faults:
                 snapshot = _snapshot_emulator(self._emulator)
             _tune_synthetic_tuner(self._protocol, self._emulator, command_name)
-            response = self._emulator.process_command(payload)
+            response = avemu_denon.handle(self._emulator, self._protocol, cmd_str) if self._denon_family else None
+            if response is None:
+                response = self._emulator.process_command(payload)
             if snapshot is not None:
                 # the reply above was built as if the command worked; undo the effect
                 _restore_emulator(self._emulator, snapshot)
@@ -1921,6 +1925,9 @@ def main() -> None:
     if not can_emulate(protocol):
         print(f'Warning: {args.model} uses an authenticated protocol.')
         print('Session handling is not emulated, so control may not work correctly.')
+
+    if avemu_denon.applies_to(protocol):
+        avemu_denon.prepare_protocol(protocol)
 
     emulator = EmulatorClient(protocol)
 
