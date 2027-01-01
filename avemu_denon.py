@@ -21,6 +21,8 @@ MAX_LEVEL = 98  # volume_level range 0-98
 
 # MV{nn} whole step, MV{nnn} half step (MV505 = 50.5)
 MAIN_VOLUME = re.compile(r'MV(?P<whole>\d{2})(?P<half>5?)')
+# MVUP / Z2UP amount 1, MVDOWN / Z2DOWN amount -1 (the document's delta forms)
+STEPS = {'MVUP': 1, 'MVDOWN': -1, 'Z2UP': 1, 'Z2DOWN': -1}
 ZONE2_VOLUME = re.compile(r'Z2(?P<level>\d{2})')
 
 
@@ -44,7 +46,7 @@ def encode_main_volume(level: float) -> str:
 
 def handle(emulator: EmulatorClient, protocol: ProtocolDefinition, command: str) -> bytes | None:
     """Reply to one command (without its terminator), or None to leave it to the engine."""
-    if command.startswith('MV') and not command.startswith(('MVMAX', 'MVUP', 'MVDOWN')):
+    if command.startswith('MV') and not command.startswith('MVMAX'):
         return _main_volume(emulator, protocol, command)
     if command.startswith('Z2'):
         return _zone2(emulator, protocol, command)
@@ -58,6 +60,12 @@ def _reply(protocol: ProtocolDefinition, text: str) -> bytes:
 def _main_volume(emulator: EmulatorClient, protocol: ProtocolDefinition, command: str) -> bytes:
     if command == 'MV?':
         return _reply(protocol, encode_main_volume(emulator.state.get('volume')))
+    if command in STEPS:
+        level = emulator.state.get('volume') + STEPS[command]
+        if not 0 <= level <= MAX_LEVEL:
+            return b''
+        emulator.state.set('volume', level)
+        return _reply(protocol, encode_main_volume(level))
     match = MAIN_VOLUME.fullmatch(command)
     if match is None:
         return b''
@@ -82,12 +90,18 @@ def _zone2(emulator: EmulatorClient, protocol: ProtocolDefinition, command: str)
             return _reply(protocol, command)
         case 'Z2MV?':
             return _reply(protocol, f'Z2MV{state.get("zone2_volume"):02d}')
+        case 'Z2UP' | 'Z2DOWN':
+            level = state.get('zone2_volume') + STEPS[command]
+            if not 0 <= level <= MAX_LEVEL:
+                return b''
+            state.set('zone2_volume', level)
+            return _reply(protocol, f'Z2{level:02d}')
         case 'Z2MU?':
             return _on_off(protocol, 'Z2MU', state.get('zone2_mute'))
         case 'Z2MUON' | 'Z2MUOFF':
             state.set('zone2_mute', command == 'Z2MUON')
             return _reply(protocol, command)
-    if command.startswith(('Z2UP', 'Z2DOWN', 'Z2CS', 'Z2CV', 'Z2HPF', 'Z2PS', 'Z2MU', 'Z2MV')):
+    if command.startswith(('Z2CS', 'Z2CV', 'Z2HPF', 'Z2PS', 'Z2MU', 'Z2MV')):
         return None
 
     volume = ZONE2_VOLUME.fullmatch(command)

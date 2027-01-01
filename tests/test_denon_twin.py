@@ -65,6 +65,40 @@ class TestMainVolume:
         assert receiver.state()['volume'] == 30
 
 
+class TestVolumeSteps:
+    """The document's delta forms: MVUP -> MV51 from MV50, Z2UP -> Z251 from Z250 (amount 1)."""
+
+    def test_main_up_and_down_move_one_step_and_reply_the_new_level(self, ask: Session, receiver: Twin) -> None:
+        assert ask.ask('MV50') == b'MV50\r'
+        assert ask.ask('MVUP') == b'MV51\r'
+        assert ask.ask('MVDOWN') == b'MV50\r'
+        assert ask.ask('MVDOWN') == b'MV49\r'
+        assert receiver.state()['volume'] == 49
+
+    def test_main_step_keeps_a_half_step_offset(self, ask: Session, receiver: Twin) -> None:
+        assert ask.ask('MV345') == b'MV345\r'
+        assert ask.ask('MVUP') == b'MV355\r'
+        assert receiver.state()['volume'] == 35.5
+
+    def test_zone_2_up_and_down_move_one_step_and_reply_the_new_level(self, ask: Session, receiver: Twin) -> None:
+        assert ask.ask('Z250') == b'Z250\r'
+        assert ask.ask('Z2UP') == b'Z251\r'
+        assert ask.ask('Z2DOWN') == b'Z250\r'
+        assert receiver.state()['zone2_volume'] == 50
+        assert receiver.state()['volume'] == 30
+
+    @pytest.mark.parametrize(('start', 'command'), [('98', 'UP'), ('00', 'DOWN')])
+    def test_steps_past_the_ends_of_the_range_are_ignored(
+        self, ask: Session, receiver: Twin, start: str, command: str
+    ) -> None:
+        assert ask.ask(f'Z2{start}') == f'Z2{start}\r'.encode()
+        assert ask.ask(f'Z2{command}') == b''
+        assert ask.ask(f'MV{start}') == f'MV{start}\r'.encode()
+        assert ask.ask(f'MV{command}') == b''
+        assert receiver.state()['zone2_volume'] == int(start)
+        assert receiver.state()['volume'] == int(start)
+
+
 class TestZone2:
     def test_power_query_says_on_or_off(self, ask: Session, receiver: Twin) -> None:
         assert ask.ask('Z2?') == b'Z2OFF\r'
