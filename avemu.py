@@ -652,12 +652,17 @@ def accept_client(
     limit = _connection_limit(protocol)
     if limit is not None:
         with _state_lock:
-            displace = not any(f in _faults for f in ('refuses-connections', 'allows-one-controller'))
+            displace = not any(
+                f in _faults
+                for f in ('refuses-connections', 'goes-offline', 'allows-one-controller')
+            )
         if displace:
             _displace_old_controllers(limit)
     with _state_lock:
         if 'refuses-connections' in _faults:
             refusal = 'refuses-connections'
+        elif 'goes-offline' in _faults:
+            refusal = 'goes-offline'
         elif 'allows-one-controller' in _faults and _clients:
             refusal = 'allows-one-controller'
         else:
@@ -684,6 +689,7 @@ def accept_client(
 
 FAULT_NAMES = (
     'refuses-connections',
+    'goes-offline',
     'goes-silent',
     'acknowledges-but-does-not-act',
     'allows-one-controller',
@@ -766,8 +772,18 @@ def set_fault(body: dict[str, Any]) -> dict[str, dict[str, Any]]:
         if not 0 <= delay_ms <= MAX_SLOW_REPLY_MS:
             raise ControlError(400, f'delayMs must be 0..{MAX_SLOW_REPLY_MS}')
         params['delayMs'] = delay_ms
-    with _state_lock:
-        _faults[name] = params
+    victims: list[Server] = []
+    with _emulator_lock:
+        with _state_lock:
+            _faults[name] = params
+            if name == 'goes-offline':
+                # hang up every live socket; state and the command log stay untouched
+                victims = list(_clients)
+                for victim in victims:
+                    victim.mark_dropped()
+                    _log_event(victim._client_id, 'dropped', 'goes-offline')
+    for victim in victims:
+        victim.hang_up()
     LOG.info('control fault set: name=%s, params=%s', name, params)
     return active_faults()
 

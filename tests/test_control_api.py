@@ -335,6 +335,37 @@ class TestFaults:
             assert send(recovered, POWER_ON)
         assert twin.state()['power'] is True
 
+    def test_goes_offline_closes_live_sockets_and_refuses_reconnects(self, twin: Twin) -> None:
+        with twin.connect() as live:
+            assert send(live, VOLUME_SET_55)
+            twin.wait_for_log(1)
+            state_before = twin.state()
+            log_before = [e for e in twin.get('/log')['entries'] if e['kind'] in ('rx', 'tx')]
+
+            twin.post('/faults', {'name': 'goes-offline'})
+
+            # the already-open socket is hung up (EOF or reset), never left open and silent
+            assert hard_close_outcome(live, POWER_ON) == b''
+
+        # state and command log survive the outage
+        assert twin.state() == state_before
+        log_after = [e for e in twin.get('/log')['entries'] if e['kind'] in ('rx', 'tx')]
+        assert log_after == log_before
+
+        # reconnects are refused while the outage lasts
+        again = twin.connect()
+        assert hard_close_outcome(again, POWER_ON) == b''
+        again.close()
+        assert twin.state() == state_before
+        refused = [e for e in twin.get('/log')['entries'] if e['kind'] == 'refused']
+        assert [e['data'] for e in refused] == ['goes-offline']
+
+        # clearing faults brings the device back with its state intact
+        twin.delete('/faults')
+        with twin.connect() as recovered:
+            assert send(recovered, POWER_ON)
+        assert twin.state()['volume'] == 55 and twin.state()['power'] is True
+
     def test_goes_silent_accepts_but_never_replies_or_acts(self, twin: Twin) -> None:
         twin.post('/faults', {'name': 'goes-silent'})
         with twin.connect() as client:
