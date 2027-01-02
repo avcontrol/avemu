@@ -98,10 +98,7 @@ class TestProtocolsLoad:
 
 # spec-grade protocols whose command list has not been transcribed from the manual yet
 # (stub `commands:` sections). Each needs the manual; remove an entry once it is modeled.
-KNOWN_UNMODELED = {
-    'classe/sigma-ssp-mkii',
-    'classe/ssp300',
-}
+KNOWN_UNMODELED: set[str] = set()
 
 
 class TestProtocolCommandsExist:
