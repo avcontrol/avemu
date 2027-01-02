@@ -143,3 +143,57 @@ class TestZone2:
         assert ask.ask('Z2MU?') == b'Z2MUON\r'
         assert ask.ask('Z2MUOFF') == b'Z2MUOFF\r'
         assert receiver.state()['zone2_mute'] is False
+
+
+class TestMainZoneReplies:
+    """PW, ZM and MU reply with the document's words (PWON | PWSTANDBY, ZMON | ZMOFF, MUON | MUOFF).
+
+    The engine printed the bool state (PW?  -> PW0) and answered setters OK, so a client waiting for
+    PWSTANDBY or PWON never saw its reply and waited out its whole window on every poll.
+    """
+
+    def test_power_query_says_on_or_standby(self, ask: Session, receiver: Twin) -> None:
+        assert ask.ask('PW?') == b'PWSTANDBY\r'
+        assert ask.ask('PWON') == b'PWON\r'
+        assert receiver.state()['power'] is True
+        assert ask.ask('PW?') == b'PWON\r'
+        assert ask.ask('PWSTANDBY') == b'PWSTANDBY\r'
+        assert receiver.state()['power'] is False
+        assert ask.ask('PW?') == b'PWSTANDBY\r'
+
+    def test_power_set_from_the_front_panel_is_reported(self, ask: Session, receiver: Twin) -> None:
+        receiver.post('/front-panel', {'patch': {'power': True}})
+        assert ask.ask('PW?') == b'PWON\r'
+
+    def test_mute_query_says_on_or_off(self, ask: Session, receiver: Twin) -> None:
+        assert ask.ask('MU?') == b'MUOFF\r'
+        assert ask.ask('MUON') == b'MUON\r'
+        assert receiver.state()['mute'] is True
+        assert ask.ask('MU?') == b'MUON\r'
+        assert ask.ask('MUOFF') == b'MUOFF\r'
+        assert receiver.state()['mute'] is False
+        assert ask.ask('MU?') == b'MUOFF\r'
+
+    def test_main_zone_query_says_on_or_off(self, ask: Session) -> None:
+        assert ask.ask('ZMOFF') == b'ZMOFF\r'
+        assert ask.ask('ZM?') == b'ZMOFF\r'
+        assert ask.ask('ZMON') == b'ZMON\r'
+        assert ask.ask('ZM?') == b'ZMON\r'
+
+
+class TestSourceAndSurroundReplies:
+    """SI{source} echoes (SIBD -> SIBD) and MS? names the mode (MS? -> MSMOVIE), as documented."""
+
+    def test_source_set_is_echoed_and_held(self, ask: Session, receiver: Twin) -> None:
+        assert ask.ask('SITV') == b'SITV\r'
+        assert receiver.state()['input'] == 'TV'
+        assert ask.ask('SI?') == b'SITV\r'
+
+    def test_source_outside_the_documented_list_is_ignored(self, ask: Session, receiver: Twin) -> None:
+        assert ask.ask('SINOPE') == b''
+        assert receiver.state()['input'] == 'BD'
+
+    def test_surround_query_names_the_mode(self, ask: Session, receiver: Twin) -> None:
+        assert ask.ask('MS?') == b'MSMOVIE\r'
+        receiver.post('/front-panel', {'patch': {'surround_mode': 'STEREO'}})
+        assert ask.ask('MS?') == b'MSSTEREO\r'

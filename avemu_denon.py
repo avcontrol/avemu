@@ -2,9 +2,10 @@
 
 The ASCII receiver families (denon/_receiver.yaml, marantz/_receiver.yaml) define command_families
 that the engine's loaded commands do not carry through: setters change no state, the Z2? query is
-shared between zone 2 power and volume, bools print as 0/1, and the volume state is a whole number.
-This module answers the documented MV and Z2 families itself and leaves every other command to the
-engine. Invalid commands are ignored (framing.invalid_commands: ignored), so they get no reply.
+shared between zone 2 power and volume, bools print as 0/1 (PW? -> PW0, not PWSTANDBY), setters
+answer OK instead of echoing, MS? prints a placeholder, and the volume state is a whole number. This
+module answers the documented PW, ZM, MU, SI, MS?, MV and Z2 families itself and leaves every other
+command to the engine. Invalid commands are ignored (framing.invalid_commands: ignored), so they get no reply.
 """
 
 from __future__ import annotations
@@ -24,6 +25,13 @@ MAIN_VOLUME = re.compile(r'MV(?P<whole>\d{2})(?P<half>5?)')
 # MVUP / Z2UP amount 1, MVDOWN / Z2DOWN amount -1 (the document's delta forms)
 STEPS = {'MVUP': 1, 'MVDOWN': -1, 'Z2UP': 1, 'Z2DOWN': -1}
 ZONE2_VOLUME = re.compile(r'Z2(?P<level>\d{2})')
+
+# command prefix -> (state variable, reply prefix, words for True/False), per the PW, ZM and MU families
+SWITCHES = {
+    'PW': ('power', 'PW', ('ON', 'STANDBY')),
+    'ZM': ('main_zone', 'ZM', ('ON', 'OFF')),
+    'MU': ('mute', 'MU', ('ON', 'OFF')),
+}
 
 
 def applies_to(protocol: ProtocolDefinition) -> bool:
@@ -50,6 +58,12 @@ def handle(emulator: EmulatorClient, protocol: ProtocolDefinition, command: str)
         return _main_volume(emulator, protocol, command)
     if command.startswith('Z2'):
         return _zone2(emulator, protocol, command)
+    if command[:2] in SWITCHES:
+        return _switch(emulator, protocol, command)
+    if command == 'MS?':
+        return _reply(protocol, 'MS' + emulator.state.get('surround_mode'))
+    if command.startswith('SI'):
+        return _source(emulator, protocol, command)
     return None
 
 
@@ -74,6 +88,28 @@ def _main_volume(emulator: EmulatorClient, protocol: ProtocolDefinition, command
         return b''
     emulator.state.set('volume', level)
     return _reply(protocol, encode_main_volume(level))
+
+
+def _switch(emulator: EmulatorClient, protocol: ProtocolDefinition, command: str) -> bytes | None:
+    variable, prefix, (on, off) = SWITCHES[command[:2]]
+    if variable == 'main_zone' and variable not in protocol.state.device:
+        variable = 'main_zone_power'  # marantz/_receiver.yaml names the ZM state main_zone_power
+    if command == prefix + '?':
+        return _reply(protocol, prefix + (on if emulator.state.get(variable) else off))
+    if command in (prefix + on, prefix + off):
+        emulator.state.set(variable, command == prefix + on)
+        return _reply(protocol, command)
+    return None
+
+
+def _source(emulator: EmulatorClient, protocol: ProtocolDefinition, command: str) -> bytes | None:
+    if command == 'SI?':
+        return None
+    # SI{source} echoes the source; invalid commands are ignored
+    if command[2:] not in _source_names(protocol):
+        return b''
+    emulator.state.set('source', command[2:])
+    return _reply(protocol, command)
 
 
 def _on_off(protocol: ProtocolDefinition, prefix: str, on: bool) -> bytes:
