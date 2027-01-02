@@ -27,6 +27,26 @@ def ask(receiver: Twin) -> Iterator[Session]:
     yield from session(receiver)
 
 
+@pytest.fixture
+def denon_twin() -> Iterator[Twin]:
+    yield from spawn_twin('denon/avr-x3800h')
+
+
+@pytest.fixture
+def denon(denon_twin: Twin) -> Iterator[Session]:
+    yield from session(denon_twin)
+
+
+@pytest.fixture
+def marantz_twin() -> Iterator[Twin]:
+    yield from spawn_twin('marantz/sr8015')
+
+
+@pytest.fixture
+def marantz(marantz_twin: Twin) -> Iterator[Session]:
+    yield from session(marantz_twin)
+
+
 class TestMainVolume:
     @pytest.mark.parametrize(
         ('command', 'reply', 'level'),
@@ -100,13 +120,30 @@ class TestVolumeSteps:
 
 
 class TestZone2:
-    def test_power_query_says_on_or_off(self, ask: Session, receiver: Twin) -> None:
-        assert ask.ask('Z2?') == b'Z2OFF\r'
+    def test_power_set_is_echoed_and_held(self, ask: Session, receiver: Twin) -> None:
         assert ask.ask('Z2ON') == b'Z2ON\r'
         assert receiver.state()['zone2_power'] is True
-        assert ask.ask('Z2?') == b'Z2ON\r'
         assert ask.ask('Z2OFF') == b'Z2OFF\r'
-        assert ask.ask('Z2?') == b'Z2OFF\r'
+        assert receiver.state()['zone2_power'] is False
+
+    def test_denon_power_query_says_on_or_off(self, denon: Session) -> None:
+        assert denon.ask('Z2?') == b'Z2OFF\r'
+        assert denon.ask('Z2ON') == b'Z2ON\r'
+        assert denon.ask('Z2?') == b'Z2ON\r'
+        assert denon.ask('Z2OFF') == b'Z2OFF\r'
+        assert denon.ask('Z2?') == b'Z2OFF\r'
+
+    def test_marantz_status_query_answers_power_source_and_volume_lines(self, marantz: Session) -> None:
+        # Marantz FY21 row 669: Z2? -> Z2ON<CR> Z2DVD<CR> Z240<CR>
+        assert marantz.ask('Z2CD') == b'Z2CD\r'
+        assert marantz.ask('Z264') == b'Z264\r'
+        assert marantz.ask('Z2?') == b'Z2ON\rZ2CD\rZ264\r'
+        assert marantz.ask('Z2OFF') == b'Z2OFF\r'
+        assert marantz.ask('Z2?') == b'Z2OFF\rZ2CD\rZ264\r'
+
+    def test_marantz_status_query_skips_the_source_line_until_a_source_is_chosen(self, marantz: Session) -> None:
+        # the twin boots with no zone 2 source; a bare "Z2" line would be no documented reply
+        assert marantz.ask('Z2?') == b'Z2OFF\rZ230\r'
 
     def test_source_selects_zone_2_and_powers_it_on_without_touching_the_main_zone(
         self, ask: Session, receiver: Twin
@@ -197,3 +234,58 @@ class TestSourceAndSurroundReplies:
         assert ask.ask('MS?') == b'MSMOVIE\r'
         receiver.post('/front-panel', {'patch': {'surround_mode': 'STEREO'}})
         assert ask.ask('MS?') == b'MSSTEREO\r'
+
+
+class TestToneDelayAndSleepReplies:
+    """PS tone and delay levels and SLP reply in the documented form, with a space and a held value.
+
+    Denon Ver.06 p.14/p.17 and Marantz FY21 rows 388-395, 519-522: PSBAS 50, PSTRE 50, PSDEL 000,
+    PSDELAY 200; setters echo. The engine printed a placeholder zero with no space (PSBAS0) and
+    answered setters OK without holding the value.
+    """
+
+    @pytest.mark.parametrize(('prefix', 'value'), [('PSBAS', '52'), ('PSTRE', '47')])
+    def test_tone_query_set_and_held(self, ask: Session, prefix: str, value: str) -> None:
+        assert ask.ask(f'{prefix} ?') == f'{prefix} 50\r'.encode()
+        assert ask.ask(f'{prefix} {value}') == f'{prefix} {value}\r'.encode()
+        assert ask.ask(f'{prefix} ?') == f'{prefix} {value}\r'.encode()
+
+    @pytest.mark.parametrize('command', ['PSBAS 43', 'PSBAS 57', 'PSBAS 5', 'PSBAS 500'])
+    def test_tone_outside_44_to_56_is_ignored(self, ask: Session, command: str) -> None:
+        assert ask.ask(command) == b''
+        assert ask.ask('PSBAS ?') == b'PSBAS 50\r'
+
+    def test_denon_delay_query_set_and_held(self, denon: Session, denon_twin: Twin) -> None:
+        assert denon.ask('PSDEL ?') == b'PSDEL 000\r'
+        assert denon.ask('PSDEL 050') == b'PSDEL 050\r'
+        assert denon.ask('PSDEL ?') == b'PSDEL 050\r'
+        assert denon_twin.state()['audio_delay'] == 50
+        assert denon.ask('PSDEL 301') == b''  # operable 0 to 300
+        assert denon.ask('PSDEL ?') == b'PSDEL 050\r'
+
+    def test_denon_lfe_query_set_and_held(self, denon: Session) -> None:
+        assert denon.ask('PSLFE ?') == b'PSLFE 00\r'
+        assert denon.ask('PSLFE 10') == b'PSLFE 10\r'
+        assert denon.ask('PSLFE ?') == b'PSLFE 10\r'
+        assert denon.ask('PSLFE 11') == b''  # 00 to 10
+
+    def test_marantz_delay_query_set_and_held(self, marantz: Session) -> None:
+        assert marantz.ask('PSDELAY ?') == b'PSDELAY 200\r'
+        assert marantz.ask('PSDELAY 120') == b'PSDELAY 120\r'
+        assert marantz.ask('PSDELAY ?') == b'PSDELAY 120\r'
+        assert marantz.ask('PSDELAY 501') == b''  # operable 0 to 500
+        assert marantz.ask('PSDELAY ?') == b'PSDELAY 120\r'
+
+    def test_sleep_query_set_and_off(self, ask: Session) -> None:
+        assert ask.ask('SLP?') == b'SLPOFF\r'
+        assert ask.ask('SLP030') == b'SLP030\r'
+        assert ask.ask('SLP?') == b'SLP030\r'
+        assert ask.ask('SLP121') == b''  # 001 to 120
+        assert ask.ask('SLPOFF') == b'SLPOFF\r'
+        assert ask.ask('SLP?') == b'SLPOFF\r'
+
+    def test_marantz_audio_input_mode_query_set_and_held(self, marantz: Session, marantz_twin: Twin) -> None:
+        assert marantz.ask('SD?') == b'SDAUTO\r'
+        assert marantz.ask('SDHDMI') == b'SDHDMI\r'
+        assert marantz.ask('SD?') == b'SDHDMI\r'
+        assert marantz_twin.state()['audio_input_mode'] == 'HDMI'
